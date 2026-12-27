@@ -354,8 +354,9 @@ char* editor_rows_to_str(int* buf_sz) {
         struct editor_row* current_row = e_config.e_rows + i;
 
         len += current_row->size + 1;
-        *buf_sz = len;
     }
+
+    *buf_sz = len;
 
     char* buf = malloc(len);
     char* p = buf;
@@ -404,6 +405,10 @@ void editor_save() {
 
     int len = 0;
     char* buf = editor_rows_to_str(&len);
+
+    if (buf == NULL && len > 0) {
+        program_exit("malloc");
+    }
 
     int fd = open(e_config.file_name, O_RDWR | O_CREAT, 0644);
 
@@ -567,6 +572,9 @@ void editor_process_keypress(void) {
             write(STDOUT_FILENO, "\x1b[2J", 4);
             write(STDOUT_FILENO, "\x1b[H", 3);
             exit(0);
+            break;
+        case CTRL_KEY('s'):
+            editor_save();
             break;
         case 127:
         case CTRL_KEY('h'):
