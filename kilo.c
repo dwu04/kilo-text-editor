@@ -1,3 +1,8 @@
+#define _DEFAULT_SOURCE
+#define _BSD_SOURCE
+#define _GNU_SOURCE
+
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -9,15 +14,44 @@
 
 #define CRLF "\r\n"
 #define CTRL_KEY(key) ((key) & 0x1f)
+#define HL_HIGHLIGHT_NUMBERS (1 << 0)
+#define HL_HIGHLIGHT_STRINGS (1 << 1)
+#define HLDB_ENTRIES (sizeof(HLDB) / sizeof(HLDB[0]))
 #define TAB_STOP 8
 #define QUIT_TIMES 2
 
+enum editor_hl {
+    HL_NORMAL = 0,
+    HL_COMMENT,
+    HL_ML_COMMENT,
+    HL_KW1,
+    HL_KW2,
+    HL_STRING,
+    HL_NUMBER,
+    HL_MATCH
+};
+
+struct editor_syntax {
+    char* filetype;
+    char** filematch;
+    char** keywords;
+    char* singleline_comment_start;
+    char* multiline_comment_start;
+    char* multiline_comment_end;
+
+    int flags;
+};
+
 struct editor_row {
+    int idx;
     int size;
     char* chars;
 
     char* render;
     int rsize;
+
+    unsigned char* hl;
+    int hl_open_comment;
 };
 
 struct editor_config {
@@ -39,7 +73,21 @@ struct editor_config {
 
     struct termios original_termios_p;
     struct editor_row* e_rows;
+    struct editor_syntax* syntax;
 } e_config;
+
+char* C_HL_extensions[] = {".c", ".h", ".cpp", NULL};
+char* C_HL_keywords[] = {"switch",    "if",      "while",   "for",    "break",
+    "continue",  "return",  "else",    "struct", "union",
+    "typedef",   "static",  "enum",    "class",  "case",
+
+    "int|",      "long|",   "double|", "float|", "char|",
+    "unsigned|", "signed|", "void|",   NULL};
+
+struct editor_syntax HLDB[] = {
+    {"c", C_HL_extensions, C_HL_keywords, "//", "/*", "*/",
+        HL_HIGHLIGHT_NUMBERS | HL_HIGHLIGHT_STRINGS},
+};
 
 void program_exit(const char* function_name) {
     write(STDOUT_FILENO, "\x1b[2J", 4);
@@ -142,6 +190,204 @@ int get_terminal_size(int* rows, int* cols) {
     return EXIT_SUCCESS;
 }
 
+int is_separator(int c) {
+    return isspace((unsigned char)c) || (unsigned char)c == '\0' ||
+        strchr(",.()+-/*=~%<>[];", (unsigned char)c) != NULL;
+}
+
+void editor_update_syntax(struct editor_row* row) {
+    unsigned char* hl = realloc(row->hl, row->rsize + 1);
+
+    if (hl == NULL) {
+        program_exit("realloc");
+    }
+
+    row->hl = hl;
+    memset(row->hl, HL_NORMAL, row->rsize);
+
+    if (e_config.syntax == NULL) {
+        return;
+    }
+
+    char** keywords = e_config.syntax->keywords;
+
+    char* scs = e_config.syntax->singleline_comment_start;
+    char* mcs = e_config.syntax->multiline_comment_start;
+    char* mce = e_config.syntax->multiline_comment_end;
+
+    int scs_len = scs ? strlen(scs) : 0;
+    int mcs_len = mcs ? strlen(mcs) : 0;
+    int mce_len = mce ? strlen(mce) : 0;
+
+    int prev_separator = 1;
+    int in_str = 0;
+    int in_comment =
+        (row->idx > 0 && (e_config.e_rows + row->idx - 1)->hl_open_comment);
+
+    int i = 0;
+
+    while (i < row->rsize) {
+        char c = *(row->render + i);
+        unsigned char prev_hl = (i > 0) ? *(row->hl + i - 1) : HL_NORMAL;
+
+        if (scs_len && !in_str && !in_comment) {
+            if (!strncmp(scs, row->render + i, scs_len)) {
+                memset(row->hl + i, HL_COMMENT, row->rsize - i);
+                break;
+            }
+        }
+
+        if (mcs_len && mce_len && !in_str) {
+            if (in_comment) {
+                *(row->hl + i) = HL_ML_COMMENT;
+
+                if (!strncmp(row->render + i, mce, mce_len)) {
+                    memset(row->hl + i, HL_ML_COMMENT, mce_len);
+
+                    i += mce_len;
+                    in_comment = 0;
+                    prev_separator = 1;
+                } else {
+                    i++;
+                }
+                continue;
+            } else if (!strncmp(row->render + i, mcs, mcs_len)) {
+                memset(row->hl + i, HL_ML_COMMENT, mcs_len);
+
+                i += mcs_len;
+                in_comment = 1;
+                continue;
+            }
+        }
+
+        if (e_config.syntax->flags & HL_HIGHLIGHT_STRINGS) {
+            if (in_str) {
+                *(row->hl + i) = HL_STRING;
+
+                if (c == '\\' && i + 1 < row->rsize) {
+                    *(row->hl + i + 1) = HL_STRING;
+                    i += 2;
+
+                    continue;
+                }
+
+                if (c == in_str) {
+                    in_str = 0;
+                    prev_separator = 1;
+                }
+
+                i++;
+                continue;
+            }
+
+            if (c == '"' || c == '\'') {
+                in_str = c;
+                *(row->hl + i) = HL_STRING;
+                i++;
+
+                continue;
+            }
+        }
+
+        if (e_config.syntax->flags & HL_HIGHLIGHT_NUMBERS) {
+            if ((isdigit((unsigned char)c) &&
+                        (prev_separator || prev_hl == HL_NUMBER)) ||
+                    (c == '.' && prev_hl == HL_NUMBER)) {
+                *(row->hl + i) = HL_NUMBER;
+                i++;
+                prev_separator = 0;
+                continue;
+            }
+        }
+
+        if (prev_separator) {
+            int j = 0;
+            for (j = 0; *(keywords + j); ++j) {
+                int klen = strlen(*(keywords + j));
+                int kw2 = *(*(keywords + j) + klen - 1) == '|';
+
+                if (kw2) {
+                    klen--;
+                }
+
+                if (!strncmp(row->render + i, *(keywords + j), klen) &&
+                        is_separator(*(row->render + i + klen))) {
+                    memset(row->hl + i, kw2 ? HL_KW2 : HL_KW1, klen);
+                    i += klen;
+                    break;
+                }
+            }
+
+            if (*(keywords + j) != NULL) {
+                prev_separator = 0;
+                continue;
+            }
+        }
+
+        prev_separator = is_separator(c);
+        i++;
+    }
+
+    int changed = (row->hl_open_comment != in_comment);
+    row->hl_open_comment = in_comment;
+
+    if (changed && row->idx + 1 < e_config.num_rows) {
+        editor_update_syntax(e_config.e_rows + row->idx + 1);
+    }
+}
+
+int editor_syntax_to_color(int hl) {
+    switch (hl) {
+        case HL_COMMENT:
+        case HL_ML_COMMENT:
+            return 36;
+        case HL_KW1:
+            return 33;
+        case HL_KW2:
+            return 32;
+        case HL_STRING:
+            return 35;
+        case HL_NUMBER:
+            return 31;
+        case HL_MATCH:
+            return 34;
+        default:
+            return 37;
+    }
+}
+
+void editor_select_syntax_hl() {
+    e_config.syntax = NULL;
+    if (e_config.file_name == NULL) {
+        return;
+    }
+
+    char* ext = strrchr(e_config.file_name, '.');
+
+    for (unsigned int i = 0; i < HLDB_ENTRIES; ++i) {
+        struct editor_syntax* s = HLDB + i;
+        unsigned int j = 0;
+
+        while (*(s->filematch + j)) {
+            int is_ext = (**(s->filematch + j) == '.');
+            int matches_ext = is_ext && ext && !strcmp(ext, *(s->filematch + j));
+            int matches_filename =
+                !is_ext && strstr(e_config.file_name, *(s->filematch + j));
+
+            if (matches_ext || matches_filename) {
+                e_config.syntax = s;
+
+                for (int filerow = 0; filerow < e_config.num_rows; ++filerow) {
+                    editor_update_syntax(e_config.e_rows + filerow);
+                }
+                return;
+            }
+
+            j++;
+        }
+    }
+}
+
 int editor_cx_to_rx(struct editor_row* row, int cx) {
     int rx = 0;
 
@@ -192,9 +438,15 @@ void editor_update_row(struct editor_row* row) {
 
     row->render[idx] = '\0';
     row->rsize = idx;
+
+    editor_update_syntax(row);
 }
 
 void editor_ins_row(int idx, const char* s, size_t len) {
+    if (idx < 0 || idx > e_config.num_rows) {
+        return;
+    }
+
     struct editor_row* new_row = realloc(
             e_config.e_rows, sizeof(*e_config.e_rows) * (e_config.num_rows + 1));
 
@@ -206,8 +458,13 @@ void editor_ins_row(int idx, const char* s, size_t len) {
     memmove(e_config.e_rows + idx + 1, e_config.e_rows + idx,
             sizeof(*e_config.e_rows) * (e_config.num_rows - idx));
 
+    for (int i = idx + 1; i <= e_config.num_rows; ++i) {
+        (e_config.e_rows + i)->idx++;
+    }
+
     struct editor_row* current_row = e_config.e_rows + idx;
 
+    current_row->idx = idx;
     current_row->size = len;
     current_row->chars = malloc(len + 1);
 
@@ -220,18 +477,22 @@ void editor_ins_row(int idx, const char* s, size_t len) {
 
     current_row->rsize = 0;
     current_row->render = NULL;
+    current_row->hl = NULL;
+    current_row->hl_open_comment = 0;
+    e_config.num_rows++;
+
     editor_update_row(current_row);
 
-    e_config.num_rows++;
     e_config.dirty++;
 }
 
 void editor_free_row(struct editor_row* row) {
     free(row->render);
     free(row->chars);
+    free(row->hl);
 }
 
-void editor_delete_row(int idx) {
+void editor_del_row(int idx) {
     if (idx < 0 || idx >= e_config.num_rows) {
         return;
     }
@@ -241,8 +502,17 @@ void editor_delete_row(int idx) {
     editor_free_row(current_row);
     memmove(current_row, current_row + 1,
             sizeof(struct editor_row) * (e_config.num_rows - idx - 1));
+
+    for (int i = idx; i < e_config.num_rows - 1; ++i) {
+        (e_config.e_rows + i)->idx--;
+    }
+
     e_config.num_rows--;
     e_config.dirty++;
+
+    if (idx < e_config.num_rows) {
+        editor_update_syntax(e_config.e_rows + idx);
+    }
 }
 
 void editor_row_ins_char(struct editor_row* row, int idx, int c) {
@@ -262,6 +532,7 @@ void editor_row_ins_char(struct editor_row* row, int idx, int c) {
     row->size++;
     *(row->chars + idx) = c;
     editor_update_row(row);
+    e_config.cursor_x++;
     e_config.dirty++;
 }
 
@@ -342,7 +613,7 @@ void editor_del_char() {
         e_config.cursor_x = (e_config.e_rows + e_config.cursor_y - 1)->size;
         editor_row_append_str(e_config.e_rows + e_config.cursor_y - 1, row->chars,
                 row->size);
-        editor_delete_row(e_config.cursor_y);
+        editor_del_row(e_config.cursor_y);
         e_config.cursor_y--;
     }
 }
@@ -358,7 +629,11 @@ char* editor_rows_to_str(int* buf_sz) {
 
     *buf_sz = len;
 
-    char* buf = malloc(len);
+    char* buf = malloc(len > 0 ? len : 1);
+    if (buf == NULL) {
+        program_exit("malloc");
+    }
+
     char* p = buf;
 
     for (int i = 0; i < e_config.num_rows; ++i) {
@@ -374,7 +649,17 @@ char* editor_rows_to_str(int* buf_sz) {
 }
 
 void editor_open(char* file_name) {
-    FILE* fp = fopen(file_name, "r");
+    char* str_dup = strdup(file_name);
+
+    if (str_dup == NULL) {
+        program_exit("strdup");
+    }
+
+    free(e_config.file_name);
+    e_config.file_name = str_dup;
+    editor_select_syntax_hl();
+
+    FILE* fp = fopen(e_config.file_name, "r");
 
     if (fp == NULL) {
         program_exit("fopen");
@@ -406,10 +691,6 @@ void editor_save() {
     int len = 0;
     char* buf = editor_rows_to_str(&len);
 
-    if (buf == NULL && len > 0) {
-        program_exit("malloc");
-    }
-
     int fd = open(e_config.file_name, O_RDWR | O_CREAT, 0644);
 
     if (fd != -1) {
@@ -430,11 +711,11 @@ void editor_save() {
 
 void editor_free(void) {
     for (int i = 0; i < e_config.num_rows; ++i) {
-        free((e_config.e_rows + i)->chars);
-        free((e_config.e_rows + i)->render);
+        editor_free_row(e_config.e_rows + i);
     }
 
     free(e_config.e_rows);
+    free(e_config.file_name);
 }
 
 struct abuf {
@@ -497,8 +778,48 @@ void editor_draw_rows(struct abuf* ab) {
             }
 
             if (len > 0) {
-                ab_append(ab, (e_config.e_rows + file_row)->render + e_config.col_off,
-                        len);
+                struct editor_row* current_row = e_config.e_rows + file_row;
+                char* c = current_row->render + e_config.col_off;
+                unsigned char* hl = current_row->hl + e_config.col_off;
+                int current_color = -1;
+
+                for (int i = 0; i < len; ++i) {
+                    if (iscntrl((unsigned char)*(c + i))) {
+                        char sym = *(c + i) <= 26 ? '@' + *(c + i) : '?';
+
+                        ab_append(ab, "\x1b[7m", 4);
+                        ab_append(ab, &sym, 1);
+                        ab_append(ab, "\x1b[m", 3);
+
+                        if (current_color != -1) {
+                            char buf[16] = {0};
+                            int char_len =
+                                snprintf(buf, sizeof(buf), "\x1b[%dm", current_color);
+                            ab_append(ab, buf, char_len);
+                        }
+                    } else if (*(hl + i) == HL_NORMAL) {
+                        if (current_color != -1) {
+                            ab_append(ab, "\x1b[39m", 5);
+                            current_color = -1;
+                        }
+
+                        ab_append(ab, c + i, 1);
+                    } else {
+                        int color = editor_syntax_to_color(*(hl + i));
+
+                        if (color != current_color) {
+                            current_color = color;
+                            char buf[16] = {0};
+                            int char_len = snprintf(buf, sizeof(buf), "\x1b[%dm", color);
+
+                            ab_append(ab, buf, char_len);
+                        }
+
+                        ab_append(ab, c + i, 1);
+                    }
+                }
+
+                ab_append(ab, "\x1b[39m", 5);
             }
         }
 
@@ -516,7 +837,7 @@ void editor_move_cursor(char key) {
         : e_config.e_rows + e_config.cursor_y;
 
     switch (key) {
-        case 'h':
+        case 'H':
             if (e_config.cursor_x != 0) {
                 e_config.cursor_x--;
             } else if (e_config.cursor_y > 0) {
@@ -524,20 +845,20 @@ void editor_move_cursor(char key) {
                 e_config.cursor_x = (e_config.e_rows + e_config.cursor_y)->size;
             }
             break;
-        case 'j':
+        case 'J':
             if (e_config.cursor_y < e_config.num_rows) {
                 e_config.cursor_y++;
             }
             break;
-        case 'k':
+        case 'K':
             if (e_config.cursor_y != 0) {
                 e_config.cursor_y--;
             }
             break;
-        case 'l':
+        case 'L':
             if (row && e_config.cursor_x < row->size) {
                 e_config.cursor_x++;
-            } else if (row && e_config.cursor_y < e_config.num_rows - 1) {
+            } else if (row && e_config.cursor_x == row->size) {
                 e_config.cursor_y++;
                 e_config.cursor_x = 0;
             }
@@ -580,10 +901,10 @@ void editor_process_keypress(void) {
         case CTRL_KEY('h'):
             editor_del_char();
             break;
-        case 'h':
-        case 'j':
-        case 'k':
-        case 'l':
+        case 'H':
+        case 'J':
+        case 'K':
+        case 'L':
             editor_move_cursor(c);
             break;
         case CTRL_KEY('l'):
@@ -634,6 +955,8 @@ void init_editor(void) {
 
     e_config.e_rows = NULL;
 
+    e_config.syntax = NULL;
+
     if (get_terminal_size(&e_config.screen_rows, &e_config.screen_cols) == -1) {
         program_exit("get_terminal_size");
     }
@@ -648,8 +971,7 @@ int main(int argc, char** argv) {
     }
 
     if (argc > 1) {
-        e_config.file_name = argv[1];
-        editor_open(e_config.file_name);
+        editor_open(argv[1]);
     }
 
     for (;;) {
