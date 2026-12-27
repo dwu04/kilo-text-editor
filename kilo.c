@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,7 @@
 #define CRLF "\r\n"
 #define CTRL_KEY(key) ((key) & 0x1f)
 #define TAB_STOP 8
+#define QUIT_TIMES 2
 
 struct editor_row {
     int size;
@@ -19,14 +21,21 @@ struct editor_row {
 };
 
 struct editor_config {
+    char* file_name;
+
     int cursor_x;
     int cursor_y;
+
+    int render_x;
+
     int screen_rows;
     int screen_cols;
-    int num_rows;
+
     int row_off;
     int col_off;
-    int render_x;
+
+    int num_rows;
+    int dirty;
 
     struct termios original_termios_p;
     struct editor_row* e_rows;
@@ -69,7 +78,7 @@ void enable_raw_mode(void) {
     }
 }
 
-char editor_read_key(void) {
+int editor_read_key(void) {
     char c = '\0';
     int nread = 0;
 
@@ -147,7 +156,7 @@ int editor_cx_to_rx(struct editor_row* row, int cx) {
     return rx;
 }
 
-void editor_update_rows(struct editor_row* row) {
+void editor_update_row(struct editor_row* row) {
     int num_tabs = 0;
 
     for (int i = 0; i < row->size; ++i) {
@@ -169,6 +178,8 @@ void editor_update_rows(struct editor_row* row) {
         char curr_char = *(row->chars + i);
 
         if (curr_char == '\t') {
+            *(row->render + idx) = ' ';
+            idx++;
             while (idx % TAB_STOP != 0) {
                 *(row->render + idx) = ' ';
                 idx++;
@@ -183,7 +194,7 @@ void editor_update_rows(struct editor_row* row) {
     row->rsize = idx;
 }
 
-void editor_append_rows(const char* s, size_t len) {
+void editor_ins_row(int idx, const char* s, size_t len) {
     struct editor_row* new_row = realloc(
             e_config.e_rows, sizeof(*e_config.e_rows) * (e_config.num_rows + 1));
 
@@ -192,9 +203,10 @@ void editor_append_rows(const char* s, size_t len) {
     }
 
     e_config.e_rows = new_row;
+    memmove(e_config.e_rows + idx + 1, e_config.e_rows + idx,
+            sizeof(*e_config.e_rows) * (e_config.num_rows - idx));
 
-    int at = e_config.num_rows;
-    struct editor_row* current_row = e_config.e_rows + at;
+    struct editor_row* current_row = e_config.e_rows + idx;
 
     current_row->size = len;
     current_row->chars = malloc(len + 1);
@@ -208,9 +220,156 @@ void editor_append_rows(const char* s, size_t len) {
 
     current_row->rsize = 0;
     current_row->render = NULL;
-    editor_update_rows(current_row);
+    editor_update_row(current_row);
 
     e_config.num_rows++;
+    e_config.dirty++;
+}
+
+void editor_free_row(struct editor_row* row) {
+    free(row->render);
+    free(row->chars);
+}
+
+void editor_delete_row(int idx) {
+    if (idx < 0 || idx >= e_config.num_rows) {
+        return;
+    }
+
+    struct editor_row* current_row = e_config.e_rows + idx;
+
+    editor_free_row(current_row);
+    memmove(current_row, current_row + 1,
+            sizeof(struct editor_row) * (e_config.num_rows - idx - 1));
+    e_config.num_rows--;
+    e_config.dirty++;
+}
+
+void editor_row_ins_char(struct editor_row* row, int idx, int c) {
+    if (idx < 0 || idx > row->size) {
+        idx = row->size;
+    }
+
+    char* new_chars = realloc(row->chars, row->size + 2);
+
+    if (new_chars == NULL) {
+        program_exit("realloc");
+    }
+
+    row->chars = new_chars;
+
+    memmove(row->chars + idx + 1, row->chars + idx, row->size - idx + 1);
+    row->size++;
+    *(row->chars + idx) = c;
+    editor_update_row(row);
+    e_config.dirty++;
+}
+
+void editor_ins_nl() {
+    if (e_config.cursor_x == 0) {
+        editor_ins_row(e_config.cursor_y, "", 0);
+    } else {
+        struct editor_row* row = e_config.e_rows + e_config.cursor_y;
+
+        editor_ins_row(e_config.cursor_y + 1, row->chars + e_config.cursor_x,
+                row->size - e_config.cursor_x);
+
+        row = e_config.e_rows + e_config.cursor_y;
+        row->size = e_config.cursor_x;
+        *(row->chars + row->size) = '\0';
+        editor_update_row(row);
+    }
+
+    e_config.cursor_y++;
+    e_config.cursor_x = 0;
+}
+
+void editor_row_append_str(struct editor_row* row, char* s, size_t len) {
+    char* new_chars = realloc(row->chars, row->size + len + 1);
+
+    if (new_chars == NULL) {
+        program_exit("realloc");
+    }
+
+    row->chars = new_chars;
+
+    memcpy(row->chars + row->size, s, len);
+    row->size += len;
+    *(row->chars + row->size) = '\0';
+
+    editor_update_row(row);
+    e_config.dirty++;
+}
+
+void editor_row_del_char(struct editor_row* row, int idx) {
+    if (idx < 0 || idx >= row->size) {
+        return;
+    }
+
+    memmove(row->chars + idx, row->chars + idx + 1, row->size - idx);
+    row->size--;
+    editor_update_row(row);
+    e_config.dirty++;
+}
+
+void editor_ins_char(int c) {
+    if (e_config.cursor_y == e_config.num_rows) {
+        editor_ins_row(e_config.num_rows, "", 0);
+    }
+
+    editor_row_ins_char(e_config.e_rows + e_config.cursor_y, e_config.cursor_x,
+            c);
+}
+
+void editor_del_char() {
+    if (e_config.cursor_x == 0 && e_config.cursor_y == 0) {
+        return;
+    }
+    if (e_config.cursor_y == e_config.num_rows) {
+        return;
+    }
+
+    struct editor_row* row = e_config.e_rows + e_config.cursor_y;
+
+    if (e_config.cursor_x > 0) {
+        editor_row_del_char(row, e_config.cursor_x - 1);
+        e_config.cursor_x--;
+    } else {
+        if (e_config.cursor_y == 0) {
+            return;
+        }
+
+        e_config.cursor_x = (e_config.e_rows + e_config.cursor_y - 1)->size;
+        editor_row_append_str(e_config.e_rows + e_config.cursor_y - 1, row->chars,
+                row->size);
+        editor_delete_row(e_config.cursor_y);
+        e_config.cursor_y--;
+    }
+}
+
+char* editor_rows_to_str(int* buf_sz) {
+    int len = 0;
+
+    for (int i = 0; i < e_config.num_rows; ++i) {
+        struct editor_row* current_row = e_config.e_rows + i;
+
+        len += current_row->size + 1;
+        *buf_sz = len;
+    }
+
+    char* buf = malloc(len);
+    char* p = buf;
+
+    for (int i = 0; i < e_config.num_rows; ++i) {
+        struct editor_row* current_row = e_config.e_rows + i;
+
+        memcpy(p, current_row->chars, current_row->size);
+        p += current_row->size;
+        *p = '\n';
+        p++;
+    }
+
+    return buf;
 }
 
 void editor_open(char* file_name) {
@@ -230,16 +389,44 @@ void editor_open(char* file_name) {
             line_len--;
         }
 
-        editor_append_rows(text, line_len);
+        editor_ins_row(e_config.num_rows, text, line_len);
     }
 
     free(text);
     fclose(fp);
+    e_config.dirty = 0;
+}
+
+void editor_save() {
+    if (e_config.file_name == NULL) {
+        return;
+    }
+
+    int len = 0;
+    char* buf = editor_rows_to_str(&len);
+
+    int fd = open(e_config.file_name, O_RDWR | O_CREAT, 0644);
+
+    if (fd != -1) {
+        if (ftruncate(fd, len) != -1) {
+            if (write(fd, buf, len) == len) {
+                close(fd);
+                free(buf);
+                e_config.dirty = 0;
+                return;
+            }
+        }
+
+        close(fd);
+    }
+
+    free(buf);
 }
 
 void editor_free(void) {
     for (int i = 0; i < e_config.num_rows; ++i) {
         free((e_config.e_rows + i)->chars);
+        free((e_config.e_rows + i)->render);
     }
 
     free(e_config.e_rows);
@@ -340,9 +527,6 @@ void editor_move_cursor(char key) {
         case 'k':
             if (e_config.cursor_y != 0) {
                 e_config.cursor_y--;
-            } else if (row && e_config.cursor_x == row->size) {
-                e_config.cursor_y++;
-                e_config.cursor_x = 0;
             }
             break;
         case 'l':
@@ -367,13 +551,26 @@ void editor_move_cursor(char key) {
 }
 
 void editor_process_keypress(void) {
-    char c = editor_read_key();
+    static int quit_times = QUIT_TIMES;
+    int c = editor_read_key();
 
     switch (c) {
+        case '\r':
+            editor_ins_nl();
+            break;
         case CTRL_KEY('q'):
+            if (e_config.dirty && quit_times > 0) {
+                quit_times--;
+                return;
+            }
+
             write(STDOUT_FILENO, "\x1b[2J", 4);
             write(STDOUT_FILENO, "\x1b[H", 3);
             exit(0);
+            break;
+        case 127:
+        case CTRL_KEY('h'):
+            editor_del_char();
             break;
         case 'h':
         case 'j':
@@ -381,7 +578,15 @@ void editor_process_keypress(void) {
         case 'l':
             editor_move_cursor(c);
             break;
+        case CTRL_KEY('l'):
+        case '\x1b':
+            break;
+        default:
+            editor_ins_char(c);
+            break;
     }
+
+    quit_times = QUIT_TIMES;
 }
 
 void editor_refresh_screen(void) {
@@ -407,13 +612,19 @@ void editor_refresh_screen(void) {
 }
 
 void init_editor(void) {
+    e_config.file_name = NULL;
+
     e_config.cursor_x = 0;
     e_config.cursor_y = 0;
-    e_config.num_rows = 0;
-    e_config.e_rows = NULL;
+    e_config.render_x = 0;
+
     e_config.row_off = 0;
     e_config.col_off = 0;
-    e_config.render_x = 0;
+
+    e_config.num_rows = 0;
+    e_config.dirty = 0;
+
+    e_config.e_rows = NULL;
 
     if (get_terminal_size(&e_config.screen_rows, &e_config.screen_cols) == -1) {
         program_exit("get_terminal_size");
@@ -429,7 +640,8 @@ int main(int argc, char** argv) {
     }
 
     if (argc > 1) {
-        editor_open(argv[1]);
+        e_config.file_name = argv[1];
+        editor_open(e_config.file_name);
     }
 
     for (;;) {
